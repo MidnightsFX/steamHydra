@@ -14,7 +14,12 @@ module SteamHydra
           'accept' => 'application/json'
         }
       )
-      return JSON.parse(modlist[:body])
+      begin
+        return JSON.parse(modlist[:body])
+      rescue => exception
+        LOG.error("Failed to parse modlist response for community #{community} e: #{exception}")
+      end
+      return []
     end
 
     def self.get_communities()

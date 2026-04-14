@@ -1,4 +1,4 @@
-tag=0.8.35
+tag=0.8.38
 
 # echo 'Updating packaged ModDB'
 # rspec -t update_moddb

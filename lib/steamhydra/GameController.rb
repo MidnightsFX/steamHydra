@@ -3,6 +3,7 @@ module SteamHydra
   module GameController
     def self.start_server_thread()
       LOG.debug("Starting Server with: #{SteamHydra.config[:start_server_cmd]}")
+      Notifications.SendMessage("Starting Server");
       thread = Thread.new {
         system("#{SteamHydra.config[:start_server_cmd]}")
         LOG.info("Server Parent thread exiting.")
@@ -35,6 +36,7 @@ module SteamHydra
 
     # Kills the server thread and checks for any processes hanging around
     def self.stop_server_thread()
+      Notifications.SendMessage("Stopping Server");
       pid_status = `ps h -o pid,ppid,args #{SteamHydra.config[:server_pid]}`
       server_alive = !pid_status.empty?
       LOG.debug("Is the server thread alive? #{server_alive}")

@@ -58,7 +58,7 @@ module SteamHydra
         end
         mods_to_install << requested_mod[:name] if mod_already_installed == false
         # Mod needs an update
-        modprofile[:installed].each do |installed_mod|
+        currently_installed.each do |installed_mod|
           next if installed_mod[:name] != requested_mod[:name]
 
           if installed_mod[:version] != requested_mod[:target_version]
@@ -75,8 +75,8 @@ module SteamHydra
           next if dep_data[1] == "BepInExPack_Valheim"
 
           LOG.debug("Checking for requested dependency mod: #{dep_data[0]}-#{dep_data[1]}")
-          # we should consider how we want to do dependencies version enforcement here
           dep_mod_meta = ModLibrary.thunderstore_check_for_named_mod_by_author(dep_data[1], dep_data[0])
+          next if mod_dependencies.include?(dep_mod_meta)
           mod_dependencies << dep_mod_meta
           mod_dependency_already_installed = false
           currently_installed.each do |installed_mod|
@@ -84,12 +84,17 @@ module SteamHydra
             full_name_match = installed_mod[:full_name] == dep_mod_meta[:full_name]
             # If the installed dependency does not match the latest version of the dependency, it needs an update
             # this only applies for inferred dependencies. Since defined ones will be selected in the targed_mods update loop
-            break if (name_match || full_name_match) && installed_mod[:version] != dep_mod_meta[:version]
-            mod_dependency_already_installed = true if name_match || full_name_match
+            if name_match || full_name_match
+              # LOG.info("#{installed_mod[:name]} check: (#{name_match} || #{full_name_match}) && #{installed_mod[:version]} == #{dep_mod_meta[:target_version]}")
+              if installed_mod[:version] == dep_mod_meta[:target_version]
+                mod_dependency_already_installed = true
+                # LOG.info("Found #{installed_mod[:name]} at correct version, no install/update needed.");
+              end
+              break
+            end
           end
-          next if mod_dependency_already_installed == true
+          next if mod_dependency_already_installed == true || mod_dependencies_to_install.include?(dep_mod_meta[:name])
           mod_dependencies_to_install << dep_mod_meta[:name]
-
         end
       end
 
@@ -121,7 +126,7 @@ module SteamHydra
 
       unless mod_dependencies_to_install.empty?
         LOG.info("Dependency installs started.")
-        mod_dependencies.each do |mod|
+        mod_dependencies.uniq.each do |mod|
           LOG.info("Starting Mod install: #{mod[:name]}")
           mod_being_updated_message << "#{mod[:name]}-[#{mod[:target_version]}](#{mod[:version_download_url]})\n"
           thunderstore_download_mod(mod[:version_download_url],"#{staging_directory}/#{mod[:name]}.zip")

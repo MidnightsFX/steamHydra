@@ -12,14 +12,31 @@ module SteamHydra
       return if SteamHydra.config.key?(:discord) == false
 
       durl = URI.parse(SteamHydra.config[:discord])
-      discord_resp = Request.make(
+      chunked_result = ""
+      response = nil
+      message.split("\n").each do |line|
+        chunked_result += line + "\n"
+
+        if (chunked_result.length > 1500)
+          response = Request.make(
+            host: "https://#{durl.host}",
+            path: "#{durl.path}",
+            headers: { "Content-Type" => "application/json" },
+            method: :post,
+            body: JSON.generate({"content": chunked_result})
+          )
+          chunked_result = ""
+        end
+      end
+      # Send whatever remaining lines of the chunked response are that have not already been sent
+      response = Request.make(
         host: "https://#{durl.host}",
         path: "#{durl.path}",
         headers: { "Content-Type" => "application/json" },
         method: :post,
-        body: JSON.generate({"content": message})
+        body: JSON.generate({"content": chunked_result})
       )
-      return discord_resp
+      return response
     end
   end
 end
