@@ -115,7 +115,7 @@ module SteamHydra
         LOG.info('Server detected as empty, stopping the server and performing the update.')
         GameController.stop_server_thread()
         if update_status[:server_update] && SteamHydra.config[:server_auto_update]
-          GameController.update_install_game(true)
+          GameController.update_install_game(true, expected_build: update_status[:latest_build])
         end
         if update_status[:mod_updates] && SteamHydra.config[:mod_auto_update]
           ModManager.install_or_update_mods()
@@ -161,7 +161,7 @@ module SteamHydra
           # end
           LOG.info("#{SteamHydra.config[:server]} Server needs an update, updating.")
         end
-        GameController.update_install_game
+        GameController.update_install_game(expected_build: update_status[:latest_build])
       end
       # if mod_updates_needed || missing_mods_status
       #   LOG.info('Mods need an update')

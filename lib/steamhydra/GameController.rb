@@ -58,16 +58,15 @@ module SteamHydra
         return status_details = { server_update: false, mod_updates: false }
       end
 
-      current_build_info = GameController.get_game_metadata(false)
-      load_game_metadata_from_local_cache()
       status_details = { server_update: false, mod_updates: false }
-      LOG.debug("Comparing Build ID for game update: #{current_build_info['buildid']} != #{SteamHydra.config[:build_id]}")
-      if SteamHydra.config[:server_auto_update] == true && current_build_info['buildid'] != SteamHydra.config[:build_id]
-        status_details[:server_update] = true
-        # Since we are performing an update we need to set the current build as what we are now running, so we don't update constantly.
-        SteamHydra.set_cfg_value(:build_id, current_build_info['buildid'])
-        SteamHydra.set_cfg_value(:build_datetime, current_build_info['timeupdated'])
-        write_game_metadata_to_local_cache(current_build_info)
+      if SteamHydra.config[:server_auto_update] == true
+        # Compare against the build steamcmd actually installed, so an update that did not land is retried on the next check.
+        status_details[:latest_build] = GameController.get_game_metadata()['buildid']
+        status_details[:installed_build] = GameController.installed_build_id()
+        LOG.debug("Comparing Build ID for game update: #{status_details[:latest_build]} != #{status_details[:installed_build]}")
+        if !status_details[:latest_build].nil? && status_details[:latest_build] != status_details[:installed_build]
+          status_details[:server_update] = true
+        end
       end
       
       if SteamHydra.config[:mod_auto_update] == true && SteamHydra.config[:modded] == true 
@@ -77,21 +76,6 @@ module SteamHydra
       end
       LOG.info("Update Status for #{SteamHydra.srv_cfg(:name)}: #{status_details}")
       return status_details
-    end
-
-    def self.write_game_metadata_to_local_cache(current_game_metadata)
-      game_metadata_file_location = "#{SteamHydra::FileManipulator.gem_resource_location}steamhydra/cache/#{SteamHydra.config[:server]}_metadata.json}"
-      File.write(game_metadata_file_location, JSON.pretty_generate(current_game_metadata))
-    end
-
-    def self.load_game_metadata_from_local_cache()
-      game_metadata_file_location = "#{SteamHydra::FileManipulator.gem_resource_location}steamhydra/cache/#{SteamHydra.config[:server]}_metadata.json}"
-       return if !File.exist?(game_metadata_file_location)
-      modprofile = File.read(game_metadata_file_location)
-      json_game_metadata = JSON.parse(modprofile)
-      SteamHydra.set_cfg_value(:build_id, json_game_metadata['buildid'])
-      SteamHydra.set_cfg_value(:build_datetime, json_game_metadata['timeupdated'])
-      return json_game_metadata
     end
 
     def self.get_game_metadata(update_server_stored_data = true)
@@ -113,7 +97,7 @@ module SteamHydra
           SteamHydra.set_cfg_value(:build_datetime, current_build['timeupdated'])
         end
       rescue
-        LOG.warn('Bad response from steam API server, using existing build data for update checking. No Update will occur.')
+        LOG.warn("Bad response from steam API server, using the last known build (#{SteamHydra.config[:build_id] || 'none'}) for update checking.")
         current_build = {
           'buildid' => SteamHydra.config[:build_id],
           'timeupdated' => SteamHydra.config[:build_datetime]
@@ -123,13 +107,62 @@ module SteamHydra
     end
 
     # Install/update &/or validate game install
-    # TODO: Check success and fail if game is not installed/updated correctly
-    def self.update_install_game(validate = false)
+    # Returns true when steamcmd succeeds and, if expected_build is provided, that build is what ended up installed.
+    def self.update_install_game(validate = false, expected_build: nil)
+      return true if GameController.run_steamcmd_update(validate, expected_build)
+      # steamcmd patches from the installed build's depot manifests. Once that build is off the public branch Steam denies access to them
+      # and the update fails (state 0x6). Without an app manifest steamcmd validates the installed files against the new build instead.
+      if GameController.remove_app_manifest()
+        return true if GameController.run_steamcmd_update(true, expected_build)
+      end
+
+      Notifications.SendMessage("#{SteamHydra.srv_cfg(:name)} update failed. Installed build: #{GameController.installed_build_id() || 'none'}, expected build: #{expected_build || 'latest'}. Check the server logs for the steamcmd output.")
+      return false
+    end
+
+    # Runs steamcmd app_update, returns true when it succeeds and, if expected_build is provided, that build is what ended up installed.
+    def self.run_steamcmd_update(validate, expected_build)
       val_cmd = 'validate' if validate
-      cmd = GameController.build_steamcmd_request("+app_update #{SteamHydra.srv_cfg(:id)} #{val_cmd}")
+      # app_info_update refreshes steamcmd's cached app info so it sees the latest build.
+      cmd = GameController.build_steamcmd_request("+app_info_update 1 +app_update #{SteamHydra.srv_cfg(:id)} #{val_cmd}")
       # TODO: Ensure that game is not running during the update | This should never be true, but we should ensure thats the case...
-      LOG.debug("Updating #{SteamHydra.srv_cfg(:name)}: #{`#{cmd}`}")
-      LOG.info('Updates Completed!')
+      output = `#{cmd} 2>&1`
+      steamcmd_status = $?
+      installed_build = GameController.installed_build_id()
+      LOG.debug("Updating #{SteamHydra.srv_cfg(:name)}: #{output}")
+      if steamcmd_status.success? && (expected_build.nil? || installed_build == expected_build)
+        LOG.info("Updates Completed! Installed build: #{installed_build}")
+        return true
+      end
+
+      LOG.warn("#{SteamHydra.srv_cfg(:name)} update failed. steamcmd #{steamcmd_status}, installed build: #{installed_build || 'none'}, expected build: #{expected_build || 'latest'}")
+      LOG.warn("steamcmd output (last 40 lines):\n#{output.lines.last(40).join}")
+      # steamcmd only prints the state it failed in, the reason is written to its content log.
+      content_log = "#{Dir.home}/Steam/logs/content_log.txt"
+      LOG.warn("steamcmd content log (last 20 lines):\n#{File.readlines(content_log).last(20).join}") if File.exist?(content_log)
+      return false
+    end
+
+    # Removes the app manifest, returns false if there was none.
+    def self.remove_app_manifest()
+      manifest = GameController.app_manifest_path()
+      return false unless File.exist?(manifest)
+
+      LOG.warn("Removing #{manifest} and retrying, steamcmd will validate the installed files against the latest build.")
+      File.delete(manifest)
+      return true
+    end
+
+    # Reads the build steamcmd last finished installing from the app manifest, nil if the game is not installed.
+    def self.installed_build_id()
+      manifest = GameController.app_manifest_path()
+      return nil unless File.exist?(manifest)
+
+      return File.read(manifest)[/"buildid"\s+"(\d+)"/, 1]
+    end
+
+    def self.app_manifest_path()
+      return "#{SteamHydra.config[:server_dir]}steamapps/appmanifest_#{SteamHydra.srv_cfg(:id)}.acf"
     end
 
     def self.build_steamcmd_request(request)
