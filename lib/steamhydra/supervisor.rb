@@ -52,7 +52,8 @@ module SteamHydra
       GameController.start_server_thread()
       SteamHydra.set_cfg_value(:start_time, Time.now.to_i)
       loop do
-        60.times do
+        next_update_check = Time.now.to_i + SteamHydra.config[:update_check_interval]
+        while Time.now.to_i < next_update_check
           sleep sleep_duration
           status = 'Checking server thread '
           status += "#{SteamHydra.config[:server_thread]} " if SteamHydra.config[:verbose] == true
@@ -107,10 +108,15 @@ module SteamHydra
         return true if update_status[:server_update] == false && update_status[:mod_updates] == false
 
         LOG.info('Update found, waiting for the server to empty.')
+        next_refresh = Time.now.to_i + SteamHydra.config[:update_check_interval]
         loop do
           break if SteamQueries.check_for_active_players() == false
 
           sleep 120
+          next if Time.now.to_i < next_refresh
+
+          update_status = Supervisor.refresh_pending_update(update_status)
+          next_refresh = Time.now.to_i + SteamHydra.config[:update_check_interval]
         end
         LOG.info('Server detected as empty, stopping the server and performing the update.')
         GameController.stop_server_thread()
@@ -125,6 +131,19 @@ module SteamHydra
       else
         LOG.warn("No Update strategy was found for: #{SteamHydra.config[:server]}. The supervisor will not automatically update this game.")
       end
+    end
+
+    # Re-runs the update check while an update waits for the server to empty. This refreshes the mod db the
+    # mod install resolves versions from, so anything released while waiting goes out in the same update
+    # instead of needing a second cycle once the players leave again.
+    def self.refresh_pending_update(update_status)
+      LOG.info('Refreshing the pending update while waiting for the server to empty.')
+      refreshed_status = GameController.check_for_server_updates()
+      # The pending update has not been applied yet, so keep it even if this check could not see it.
+      refreshed_status[:server_update] ||= update_status[:server_update]
+      refreshed_status[:mod_updates] ||= update_status[:mod_updates]
+      refreshed_status[:latest_build] ||= update_status[:latest_build]
+      return refreshed_status
     end
 
     def self.runtime_maintenance()

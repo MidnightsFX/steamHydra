@@ -18,7 +18,8 @@ class CLI < Thor
   option :debug, type: :boolean, default: false, desc: 'Enables debug level logging.'
   option :location, type: :string, default: '/server', desc: 'Sets where the server is installed. Defaults to /server, used for container installs.'
   option :showstatus, type: :boolean, default: true, desc: 'Toggle showing of server status on a frequent interval in logs.'
-  option :status_interval, type: :numeric, default: 30, desc: 'Number of seconds to sleep between server liveliness, decrease to check for updates more frequently.'
+  option :status_interval, type: :numeric, default: 30, desc: 'Number of seconds to sleep between server liveliness checks.'
+  option :update_check_interval, type: :numeric, default: 900, desc: 'Number of seconds between checks for server and mod updates. A pending update is also refreshed on this interval while waiting for players to leave.'
   def start(server_name)
     SteamHydra.check_and_set_server(server_name)
     SteamHydra.set_defaults() # Always set defaults after declaring server type so we can set that servers defaults
@@ -31,6 +32,7 @@ class CLI < Thor
     SteamHydra.set_crossplay if options[:crossplay]
     SteamHydra.set_server_auto_update(options[:auto_updateserver])
     SteamHydra.set_mod_auto_update(options[:auto_updatemods])
+    SteamHydra.set_cfg_value(:update_check_interval, options[:update_check_interval])
     # SteamHydra.set_cfg_value(:showcfg, options[:showcfg])
     # kick off startup workflow and watcher
     SteamHydra::Supervisor.main_loop(options)

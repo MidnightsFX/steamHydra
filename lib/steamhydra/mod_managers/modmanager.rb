@@ -3,7 +3,16 @@ require "open-uri"
 module SteamHydra
   # Mod manager Interface
   module ModManager
-    
+
+    # Thunderstore intermittently fails a download with a 5xx, retry before giving up on the mod.
+    DOWNLOAD_RETRIES = 10
+    DOWNLOAD_RETRY_BACKOFF = 5
+    # A failed install is retried on the next update check, which stops the server to do it. Back off
+    # so a thunderstore outage does not bounce the server on every check.
+    INSTALL_FAILURE_COOLDOWN = 3600
+
+    @install_failed_at = nil
+
     def self.install_or_update_mods(update: true, server_directory: SteamHydra.config[:server_dir])
       if SteamHydra.config[:modded] != true
         LOG.debug("Mods not enabled, not installing any mods.")
@@ -47,6 +56,7 @@ module SteamHydra
       mod_dependencies_to_install = []
       mod_dependencies = []
       mod_being_updated_message = []
+      failed_mod_installs = []
 
       targeted_mods.each do |requested_mod|
         # Mod not yet installed
@@ -70,12 +80,26 @@ module SteamHydra
       # We always want to lookup dependencies for managed mods, incase they change and since they are not tracked elsewhere
       targeted_mods.each do |target_mod|
         mod_metadata = ModLibrary.thunderstore_check_for_named_mod(target_mod[:full_name])
-        mod_metadata[:dependencies].split(",").each do |dep|
-          dep_data = dep.split("-")
-          next if dep_data[1] == "BepInExPack_Valheim"
+        # A stale mod db or a deleted package would otherwise stop every other install, update and removal.
+        if mod_metadata.nil?
+          LOG.warn("Could not find #{target_mod[:full_name]} in the mod db, skipping its dependency check.")
+          next
+        end
 
-          LOG.debug("Checking for requested dependency mod: #{dep_data[0]}-#{dep_data[1]}")
-          dep_mod_meta = ModLibrary.thunderstore_check_for_named_mod_by_author(dep_data[1], dep_data[0])
+        mod_metadata[:dependencies].split(",").each do |dep|
+          # Dependencies are owner-name-version. Names and versions never contain "-" but team names can (LVH-IT),
+          # so take the version and name off the end and keep the rest as the owner.
+          dep_data = dep.split("-")
+          dep_name = dep_data[-2]
+          dep_owner = dep_data[0..-3].join("-")
+          next if dep_name == "BepInExPack_Valheim"
+
+          LOG.debug("Checking for requested dependency mod: #{dep_owner}-#{dep_name}")
+          dep_mod_meta = ModLibrary.thunderstore_check_for_named_mod_by_author(dep_name, dep_owner)
+          if dep_mod_meta.nil?
+            LOG.warn("#{target_mod[:full_name]} requires #{dep}, which could not be found in the mod db. Skipping this dependency.")
+            next
+          end
           next if mod_dependencies.include?(dep_mod_meta)
           mod_dependencies << dep_mod_meta
           mod_dependency_already_installed = false
@@ -127,10 +151,12 @@ module SteamHydra
       unless mod_dependencies_to_install.empty?
         LOG.info("Dependency installs started.")
         mod_dependencies.uniq.each do |mod|
-          LOG.info("Starting Mod install: #{mod[:name]}")
+          unless ModManager.install_mod(mod, staging_directory, server_directory)
+            failed_mod_installs << mod[:name]
+            next
+          end
+
           mod_being_updated_message << "#{mod[:name]}-[#{mod[:target_version]}](#{mod[:version_download_url]})\n"
-          thunderstore_download_mod(mod[:version_download_url],"#{staging_directory}/#{mod[:name]}.zip")
-          extract_and_move_mod(staging_directory, mod[:name], server_directory: server_directory)
           modprofile[:installed] << { name: mod[:name], version: mod[:target_version], full_name: mod[:full_name] }
         end
       end
@@ -140,10 +166,12 @@ module SteamHydra
         targeted_mods.each do |requested_mod|
           next if requested_mod[:name] != mod_to_install
 
-          LOG.info("Starting Mod install: #{requested_mod[:name]}")
+          unless ModManager.install_mod(requested_mod, staging_directory, server_directory)
+            failed_mod_installs << requested_mod[:name]
+            next
+          end
+
           mod_being_updated_message << "#{requested_mod[:name]}-[#{requested_mod[:target_version]}](#{requested_mod[:version_download_url]})\n"
-          thunderstore_download_mod(requested_mod[:version_download_url],"#{staging_directory}/#{requested_mod[:name]}.zip")
-          extract_and_move_mod(staging_directory, requested_mod[:name], server_directory: server_directory)
           modprofile[:installed] << { name: requested_mod[:name], version: requested_mod[:target_version], full_name: requested_mod[:full_name] }
         end
       end
@@ -158,13 +186,14 @@ module SteamHydra
         end
       end
 
-      message_mod_updates(mod_being_updated_message, mods_to_remove)
+      ModManager.record_install_failures(failed_mod_installs)
+      message_mod_updates(mod_being_updated_message, mods_to_remove, failed_mod_installs)
       # Write out all of the mod profile changes so we know the current state of things for next time- regardless of container status
       ModManager.update_mod_profile(modprofile, modprofile_directory: server_directory)
     end
 
-    def self.message_mod_updates(mod_being_updated_message, mods_to_remove)
-      return if mod_being_updated_message.empty? && mods_to_remove.empty?
+    def self.message_mod_updates(mod_being_updated_message, mods_to_remove, failed_mod_installs = [])
+      return if mod_being_updated_message.empty? && mods_to_remove.empty? && failed_mod_installs.empty?
 
       message = ""
       if !mod_being_updated_message.empty?
@@ -178,6 +207,13 @@ module SteamHydra
         message += "The following mods were removed\n"
         mods_to_remove.each do |rm_mod|
           message += "#{rm_mod}\n"
+        end
+      end
+
+      if !failed_mod_installs.empty?
+        message += "The following mods could not be downloaded or extracted and will be retried later\n"
+        failed_mod_installs.each do |failed_mod|
+          message += "#{failed_mod}\n"
         end
       end
 
@@ -217,29 +253,117 @@ module SteamHydra
       return false if !File.exist?("#{modprofile_directory}mod_profile.json")
       # bail if there is no mod profile to base updates on
 
+      # A failed install leaves the mod out of the profile, so the check below would never notice it is
+      # missing. Report the pending retry instead once the cooldown has passed.
+      unless @install_failed_at.nil?
+        if ModManager.in_install_failure_cooldown?
+          LOG.info("Mods failed to install recently, waiting before retrying them.")
+          return false
+        end
+
+        LOG.info("Retrying the mods that failed to install earlier.")
+        return true
+      end
+
       modprofile = JSON.parse(File.read("#{modprofile_directory}mod_profile.json"), symbolize_names: true)
       updates_available = false
       modprofile[:installed].each do |mod|
         moddb = ModLibrary.thunderstore_check_for_named_mod(mod[:full_name])
+        # A deleted package or a stale mod db would otherwise stop the update check for every other mod.
+        if moddb.nil?
+          LOG.warn("Could not find installed mod #{mod[:full_name]} in the mod db, skipping its update check.")
+          next
+        end
         LOG.info("Checking for #{mod[:full_name]} updates: current #{mod[:version]} -> #{moddb[:target_version]} | #{mod[:version].strip != moddb[:target_version].strip}");
         updates_available = true if "#{mod[:version].strip}" != "#{moddb[:target_version].strip}"
       end
       return updates_available
     end
 
-    def self.thunderstore_download_mod(url, destination_file)
-      LOG.debug("Downloading file: #{url} to #{destination_file}")
-      download = URI.open(url)
-      IO.copy_stream(download, destination_file)
-      LOG.debug("Download complete.")
+    # Downloads and installs a single mod. Returns false when the download or the extraction failed, the
+    # mod is then left out of the mod profile so the next update check picks it up again.
+    def self.install_mod(mod, staging_directory, server_directory)
+      LOG.info("Starting Mod install: #{mod[:name]}")
+      # Anything a previously failed mod left behind would get copied into this mods plugin folder.
+      ModManager.clear_staging_directory(staging_directory)
+      return false unless thunderstore_download_mod(mod[:version_download_url], "#{staging_directory}/#{mod[:name]}.zip")
+
+      return extract_and_move_mod(staging_directory, mod[:name], server_directory: server_directory)
     end
 
+    def self.clear_staging_directory(staging_directory)
+      `rm -rf #{staging_directory}/*`
+    end
+
+    def self.record_install_failures(failed_mod_installs)
+      if failed_mod_installs.empty?
+        @install_failed_at = nil
+        return
+      end
+
+      @install_failed_at = Time.now.to_i
+      LOG.warn("Mods that could not be installed: #{failed_mod_installs}. Retrying in #{INSTALL_FAILURE_COOLDOWN} seconds.")
+    end
+
+    # Installing mods stops the server, so retrying a download that thunderstore keeps failing on every
+    # update check would keep bouncing it. Hold off until the cooldown expires.
+    def self.in_install_failure_cooldown?()
+      return false if @install_failed_at.nil?
+      return false if (Time.now.to_i - @install_failed_at) >= INSTALL_FAILURE_COOLDOWN
+
+      return true
+    end
+
+    # Returns false once the retries are exhausted. Thunderstore fails downloads with a 5xx often enough
+    # that it should not take the whole supervisor down with it.
+    def self.thunderstore_download_mod(url, destination_file)
+      LOG.debug("Downloading file: #{url} to #{destination_file}")
+      tries = 0
+      loop do
+        tries += 1
+        begin
+          URI.open(url, open_timeout: 30, read_timeout: 120) do |download|
+            IO.copy_stream(download, destination_file)
+          end
+          raise("the downloaded archive is empty") if File.size(destination_file).zero?
+
+          LOG.debug("Download complete.")
+          return true
+        rescue => e
+          # A partial download only shows up later as a failed extraction, drop it so nothing uses it.
+          File.delete(destination_file) if File.exist?(destination_file)
+          LOG.warn("Download of #{url} failed (attempt #{tries} of #{DOWNLOAD_RETRIES}): #{e}")
+          if tries >= DOWNLOAD_RETRIES
+            LOG.error("Unable to download #{url}. Retries exceeded.")
+            return false
+          end
+
+          sleep(DOWNLOAD_RETRY_BACKOFF * tries)
+        end
+      end
+    end
+
+    # Returns false when the archive could not be extracted, the mod is left uninstalled rather than
+    # half copied into the plugins folder.
     def self.extract_and_move_mod(staging_directory, modname, server_directory: SteamHydra.config[:server_dir])
       LOG.debug("unzip -o #{staging_directory}/#{modname}.zip")
-      status = system("unzip -o #{staging_directory}/#{modname}.zip -d #{staging_directory}")
-      LOG.debug("Archive unzipped? #{status}.")
-      `rm #{staging_directory}/#{modname}.zip`
+      system("unzip -o #{staging_directory}/#{modname}.zip -d #{staging_directory}")
+      unzip_status = $?&.exitstatus
+      LOG.debug("Archive unzip exit status: #{unzip_status}.")
+      `rm -f #{staging_directory}/#{modname}.zip`
+      # unzip exits 1 for warnings it recovered from, anything past that means the archive was unusable.
+      if unzip_status.nil? || unzip_status > 1
+        LOG.error("Could not extract #{modname}, the archive was corrupt or incomplete. Skipping this mod.")
+        ModManager.clear_staging_directory(staging_directory)
+        return false
+      end
+
       mod_folder_files = Dir.children(staging_directory)
+      if mod_folder_files.empty?
+        LOG.error("#{modname} extracted to an empty folder, there is nothing to install. Skipping this mod.")
+        return false
+      end
+
       FileManipulator.ensure_file("#{server_directory}BepInEx/plugins/#{modname}" ,nil, false)
 
       if mod_folder_files.include?("plugins")
@@ -258,7 +382,8 @@ module SteamHydra
       end
 
       LOG.debug("#{modname} extraction and move complete. Cleaning folder.")
-      `rm -rf #{staging_directory}/*`
+      ModManager.clear_staging_directory(staging_directory)
+      return true
     end
   end
 end

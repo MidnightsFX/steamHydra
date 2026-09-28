@@ -45,19 +45,45 @@ module SteamHydra
         LOG.debug("Starting download of BapInEx #{bepInExPack_metadata[:target_version]}")
         LOG.debug("Looking for BepInEx: #{bepInExPack_metadata[:version_download_url]}")
         SteamHydra::FileManipulator.ensure_file(staging_dir, nil, true)
-        ModManager.thunderstore_download_mod(bepInExPack_metadata[:version_download_url], "#{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip")
+        # The version marker below is what stops this from running again, so nothing may be written until
+        # the modloader is actually in place. Otherwise the server would silently run unmodded forever.
+        unless ModManager.thunderstore_download_mod(bepInExPack_metadata[:version_download_url], "#{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip")
+          SteamHydra::FileManipulator.modtools_install_failed("the modloader could not be downloaded from thunderstore", staging_dir)
+          return
+        end
+
         LOG.debug("Unzipping modtools.")
-        status = system("unzip -o #{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip -d #{staging_dir}")
-        LOG.debug("Archive unzipped? #{status}.")
-        `rm #{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip`
+        system("unzip -o #{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip -d #{staging_dir}")
+        unzip_status = $?&.exitstatus
+        LOG.debug("Archive unzip exit status: #{unzip_status}.")
+        `rm -f #{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip`
+        # unzip exits 1 for warnings it recovered from, anything past that means the archive was unusable.
+        if unzip_status.nil? || unzip_status > 1
+          SteamHydra::FileManipulator.modtools_install_failed("the modloader archive was corrupt or incomplete", staging_dir)
+          return
+        end
+
         LOG.debug('Copying BepInEx files to correct locations.')
         copy_status = system("cp -r #{staging_dir}/BepInExPack_Valheim/* #{target_directory}") # this depends on the current packaging format of denikson/BepInExPack_Valheim
         LOG.debug("Copy status: #{copy_status}")
+        unless copy_status
+          SteamHydra::FileManipulator.modtools_install_failed("the modloader files could not be copied into the server directory", staging_dir)
+          return
+        end
+
         `touch #{target_directory}modloader-#{bepInExPack_metadata[:target_version]}`
         `rm -rf #{staging_dir}/*`
       else
         LOG.warn("No modloader definition found for gameserver type: #{SteamHydra.config[:server]}")
       end
+    end
+
+    # The server can still start without the modloader, it just starts unmodded. Say so loudly, the
+    # install is reattempted on the next start.
+    def self.modtools_install_failed(reason, staging_dir)
+      LOG.error("Modtools install failed, #{reason}. The server will start without mods, the install is retried on the next restart.")
+      Notifications.SendMessage("#{SteamHydra.srv_cfg(:name)} could not install its modloader, #{reason}. The server is starting without mods and will retry the install on the next restart.")
+      `rm -rf #{staging_dir}/*`
     end
 
     # Valdiate gamefiles and modfiles

@@ -84,6 +84,7 @@ module SteamHydra
     SteamHydra.set_cfg_value(:update_mods_on_start, false)
     SteamHydra.set_cfg_value(:gem_dir, __dir__[0..-12])
     SteamHydra.set_cfg_value(:server_failures, 0)
+    SteamHydra.set_cfg_value(:update_check_interval, 900)
 
     if (ENV['DiscordHook'])
       SteamHydra.set_cfg_value(:message_system, :discord)

@@ -1,8 +1,8 @@
-version: "3"
 services:
-  vahleim:
+  valheim:
     build: .
-    command: start Valheim --showstatus=false --auto_updatemods=true --status_interval=1
+    command: start Valheim --showstatus=false --auto_updatemods=true --status_interval=1 --validate=true --auto_updateserver=true
+
     environment:
       SessionName: 'steamhydra-debug'
       ServerMap: 'mapname2'
