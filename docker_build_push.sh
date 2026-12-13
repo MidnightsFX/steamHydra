@@ -1,8 +1,9 @@
-tag=0.10.0
+tag=0.11.0
 
 # echo 'Updating packaged ModDB'
 # rspec -t update_moddb
 rake build
-docker build . -t midnightsfx/steamhydra-valheim:${tag}
+# Without these the base image and apt upgrade come from the build cache, and security updates are missed.
+docker build . --pull --no-cache -t midnightsfx/steamhydra-valheim:${tag}
 
 docker push midnightsfx/steamhydra-valheim:${tag}

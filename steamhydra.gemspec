@@ -12,7 +12,7 @@ Gem::Specification.new do |spec|
   spec.description   = 'SteamHydra is designed to manage steam game servers on linux.'
   spec.homepage      = 'https://github.com/MidnightsFX/steamhydra'
   spec.license       = 'MIT'
-  spec.required_ruby_version = Gem::Requirement.new('>= 3.1.3')
+  spec.required_ruby_version = Gem::Requirement.new('>= 3.2')
 
   # spec.metadata['allowed_push_host'] = "TODO: Set to 'http://mygemserver.com'"
 
@@ -29,7 +29,7 @@ Gem::Specification.new do |spec|
   spec.executables   = spec.files.grep(%r{^bin/}) { |f| File.basename(f) }
   spec.require_paths = ['lib']
 
-  spec.add_runtime_dependency 'sqlite3', '~> 1.3'
+  spec.add_runtime_dependency 'sqlite3', '~> 2.10', '>= 2.10.2'
   spec.add_runtime_dependency 'steam-condenser', '~> 1.3.11'
   spec.add_runtime_dependency 'thor', '~> 1.4.0'
 

@@ -1,44 +1,28 @@
-FROM ruby:3.4.5-bookworm
+# This setup is designed for local builds and testing
+# If you are building this yourself, build the gem first with rake build
 
-# These packages are for Gameserver & tooling support
- RUN apt-get update \
-     && apt-get -y install curl libatomic1 libpulse-dev libpulse0
+FROM ruby:3.4-slim-trixie
 
-# RUN apt-get update \
-#     && apt-get -y install \
-#         libc6-dev \
-#         libstdc++6 \
-#         libsdl2-2.0-0 \
-#         libcurl4 \
-#         libc6-dev \
-#         libsdl2-2.0-0 \
-#         curl \
-#         iproute2 \
-#         libcurl4 \
-#         ca-certificates \
-#         procps \
-#         locales \
-#         unzip \
-#         libpulse-dev \
-#         libatomic1 \
-#         libc6
+# libatomic1 and libpulse are for Valheim's crossplay library, lib32gcc-s1 is for steamcmd, procps and unzip are used by steamhydra.
+# Recommended packages are skipped because libpulse0 recommends a full set of audio and video codecs.
+RUN apt-get update \
+     && apt-get -y upgrade \
+     && apt-get -y install --no-install-recommends \
+         ca-certificates \
+         curl \
+         lib32gcc-s1 \
+         libatomic1 \
+         libpulse-mainloop-glib0 \
+         libpulse0 \
+         procps \
+         unzip \
+     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /steamcmd
-# These are all for steam CMD
-RUN apt-get -y install lib32gcc-s1
 RUN curl -sqL "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz" | tar zxvf -
 
-# This setup is designed for local builds and testing
-# If you are building this yourself you will need to install dependencies and build the gem locally
-
-# the following installs the gem through bundler to get current deps- and then reinstalls the gem through system to expose the executable
-# its lazy, but your deps should always be recent, so patching ideally is less of an issue, ensure the built gem has a strict enough version specification if needed.
-COPY pkg/steamhydra-0.1.1.gem /gem/steamhydra-0.1.1.gem
-RUN gem unpack /gem/steamhydra-0.1.1.gem --target  /gem/
-COPY docker-gemfile Gemfile
-RUN gem install bundler
-RUN bundle install
-RUN gem install --local /gem/steamhydra-0.1.1.gem
+COPY pkg/steamhydra-0.1.1.gem /gem/
+RUN gem install --no-document /gem/steamhydra-0.1.1.gem
 
 # Use a persistent volume for game data, setup, saves and backups
 VOLUME /server/
