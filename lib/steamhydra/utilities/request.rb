@@ -58,6 +58,7 @@ module SteamHydra
         retry if tries <= max_retries
         LOG.error('Unable to complete a network call. Retries exceeded.')
         LOG.error("#{e}")
+        return nil
       end
     end
   end

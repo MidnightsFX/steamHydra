@@ -70,7 +70,7 @@ module SteamHydra
       end
       
       if SteamHydra.config[:mod_auto_update] == true && SteamHydra.config[:modded] == true 
-        # This updates the all available mod metadata from thunderstore
+        # This updates the all available mod metadata from the mod sources
         ModLibrary.populate_game_mod_library(:valheim, true)
         status_details[:mod_updates] = ModManager.updates_available_from_mod_profile
       end

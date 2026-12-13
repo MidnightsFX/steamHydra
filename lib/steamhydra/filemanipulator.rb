@@ -35,7 +35,11 @@ module SteamHydra
       case SteamHydra.config[:server]
       when 'Valheim'
         ModLibrary.populate_game_mod_library(:valheim)
-        bepInExPack_metadata = ModLibrary.thunderstore_check_for_named_mod("denikson-BepInExPack", version: SteamHydra.config[:modded_metadata][:bepinex])
+        bepInExPack_metadata = ModLibrary.check_for_named_mod("denikson-BepInExPack_Valheim", version: SteamHydra.config[:modded_metadata][:bepinex])
+        if bepInExPack_metadata.nil?
+          SteamHydra::FileManipulator.modtools_install_failed("none of the mod sources have the modloader", staging_dir)
+          return
+        end
         LOG.debug("Modtool version resolved to: #{bepInExPack_metadata[:target_version]}")
         if File.exist?("#{target_directory}modloader-#{bepInExPack_metadata[:target_version]}")
           LOG.debug("Modloader already installed.")
@@ -47,8 +51,8 @@ module SteamHydra
         SteamHydra::FileManipulator.ensure_file(staging_dir, nil, true)
         # The version marker below is what stops this from running again, so nothing may be written until
         # the modloader is actually in place. Otherwise the server would silently run unmodded forever.
-        unless ModManager.thunderstore_download_mod(bepInExPack_metadata[:version_download_url], "#{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip")
-          SteamHydra::FileManipulator.modtools_install_failed("the modloader could not be downloaded from thunderstore", staging_dir)
+        unless ModManager.download_mod(bepInExPack_metadata[:version_download_url], "#{staging_dir}/modloader-#{bepInExPack_metadata[:target_version]}.zip")
+          SteamHydra::FileManipulator.modtools_install_failed("the modloader could not be downloaded from #{bepInExPack_metadata[:source]}", staging_dir)
           return
         end
 
@@ -86,11 +90,11 @@ module SteamHydra
       `rm -rf #{staging_dir}/*`
     end
 
-    # Valdiate gamefiles and modfiles
+    # Valdiate gamefiles
     def self.validate_gamefiles(validate_status)
       return false unless validate_status
 
-      LOG.info('Validating gamefiles and mods, this can take a while.')
+      LOG.info('Validating gamefiles, this can take a while.')
       GameController.update_install_game(true) # update/install & validate game install
       # GameController.check_mods_and_update(true) # update & validate Mods
     end

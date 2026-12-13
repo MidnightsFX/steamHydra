@@ -7,7 +7,7 @@ class CLI < Thor
   $stdout.sync = true
 
   desc('start <server_name>', "Starts the Steam server lifecycle manager with the specified server. Valid servers are: #{SteamHydra::SUPPORTED_SERVERS.keys}")
-  option :validate, aliases: :v, type: :boolean,  default: false, desc: 'Validate gamefiles and mods before starting'
+  option :validate, aliases: :v, type: :boolean,  default: false, desc: 'Validate gamefiles before starting'
   option :update_mods_on_start, aliases: :u, type: :boolean, default: false, desc: 'Update the mod-db on startup to ensure up to date mods are pulled in'
   option :crossplay, type: :boolean, default: false, desc: 'Enables starting the server in crossplay mode'
   option :auto_updateserver, type: :boolean, default: false, desc: 'Automatically updates the server when a new build is available.'
@@ -16,7 +16,6 @@ class CLI < Thor
   option :auto_restart, type: :boolean, default: false, desc: 'Automatically restart the game process if it is not detected.'
   option :verbose, type: :boolean, default: false, desc: 'Enables log spam. Pair with debug logging for fininite details on whats happening.'
   option :debug, type: :boolean, default: false, desc: 'Enables debug level logging.'
-  option :location, type: :string, default: '/server', desc: 'Sets where the server is installed. Defaults to /server, used for container installs.'
   option :showstatus, type: :boolean, default: true, desc: 'Toggle showing of server status on a frequent interval in logs.'
   option :status_interval, type: :numeric, default: 30, desc: 'Number of seconds to sleep between server liveliness checks.'
   option :update_check_interval, type: :numeric, default: 900, desc: 'Number of seconds between checks for server and mod updates. A pending update is also refreshed on this interval while waiting for players to leave.'

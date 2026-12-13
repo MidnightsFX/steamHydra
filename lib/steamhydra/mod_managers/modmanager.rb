@@ -8,32 +8,32 @@ module SteamHydra
     DOWNLOAD_RETRIES = 10
     DOWNLOAD_RETRY_BACKOFF = 5
     # A failed install is retried on the next update check, which stops the server to do it. Back off
-    # so a thunderstore outage does not bounce the server on every check.
+    # so an outage of a mod source does not bounce the server on every check.
     INSTALL_FAILURE_COOLDOWN = 3600
 
     @install_failed_at = nil
 
     def self.install_or_update_mods(update: true, server_directory: SteamHydra.config[:server_dir])
       if SteamHydra.config[:modded] != true
-        LOG.debug("Mods not enabled, not installing any mods.")
+        LOG.warn("Mods are listed but EnableMods is not 'true', not installing any mods.") unless ENV['Mods'].nil?
+        return
       end
       if ENV['Mods'].nil?
         LOG.info("No mods set, skipping mod install.")
         return
       end
 
-      modlist = ENV['Mods'].split(",")
+      modlist = ModManager.requested_mod_list()
 
       case SteamHydra.config[:server]
       when 'Valheim'
         resolved_mods = []
-        modlist.each do |mod|
-          mod_and_version = mod.split("+")
+        modlist.each do |mod_and_version|
           mod_result = nil
           if mod_and_version.length > 1
-            mod_result = ModLibrary.thunderstore_check_for_named_mod(mod_and_version[0], version: mod_and_version[1])
+            mod_result = ModLibrary.check_for_named_mod(mod_and_version[0], version: mod_and_version[1])
           else
-            mod_result = ModLibrary.thunderstore_check_for_named_mod(mod_and_version[0])
+            mod_result = ModLibrary.check_for_named_mod(mod_and_version[0])
           end
           if mod_result.nil?
             LOG.warn("#{mod_and_version[0]} search did not result in any mods, skipping to next mod.")
@@ -45,6 +45,25 @@ module SteamHydra
       else
         LOG.info("Mod manager not setup to manage mods for #{SteamHydra.config[:server]}")
       end
+    end
+
+    # The entries of the Mods list as [name] or [name, pinned version]. Spaces around the commas are ignored, YAML
+    # block styles fold long lists into them. An empty entry would otherwise match every mod in the mod db.
+    def self.requested_mod_list()
+      return ENV['Mods'].to_s.split(",").map(&:strip).reject(&:empty?).map { |mod| mod.split("+") }
+    end
+
+    # The versions the Mods list pins, by the lowercase full name of the mod each entry resolves to.
+    def self.pinned_mod_versions()
+      pinned_versions = {}
+      ModManager.requested_mod_list().each do |mod_and_version|
+        next if mod_and_version.length < 2
+
+        mod_result = ModLibrary.check_for_named_mod(mod_and_version[0], version: mod_and_version[1])
+        # The sources do not agree on the case of some author names, and the pin can come from another one than the installed copy.
+        pinned_versions[mod_result[:full_name].downcase] = mod_and_version[1] unless mod_result.nil?
+      end
+      return pinned_versions
     end
 
     def self.valheim_install_update_remove_mod(targeted_mods, update, staging_directory: "#{SteamHydra::FileManipulator.gem_resource_location}steamhydra/cache/modtemp", server_directory: )
@@ -79,7 +98,7 @@ module SteamHydra
 
       # We always want to lookup dependencies for managed mods, incase they change and since they are not tracked elsewhere
       targeted_mods.each do |target_mod|
-        mod_metadata = ModLibrary.thunderstore_check_for_named_mod(target_mod[:full_name])
+        mod_metadata = ModLibrary.check_for_named_mod(target_mod[:full_name])
         # A stale mod db or a deleted package would otherwise stop every other install, update and removal.
         if mod_metadata.nil?
           LOG.warn("Could not find #{target_mod[:full_name]} in the mod db, skipping its dependency check.")
@@ -87,19 +106,19 @@ module SteamHydra
         end
 
         mod_metadata[:dependencies].split(",").each do |dep|
-          # Dependencies are owner-name-version. Names and versions never contain "-" but team names can (LVH-IT),
-          # so take the version and name off the end and keep the rest as the owner.
-          dep_data = dep.split("-")
-          dep_name = dep_data[-2]
-          dep_owner = dep_data[0..-3].join("-")
+          # Dependencies are owner-name-version. Names never contain "-" but team names can (LVH-IT), and so can
+          # the prerelease versions on Hexium (1.4.0-beta.2).
+          dep_owner, dep_name = dep.match(/\A(.+)-([^-]+)-\d+\.\d+\.\d+/)&.captures
           next if dep_name == "BepInExPack_Valheim"
 
           LOG.debug("Checking for requested dependency mod: #{dep_owner}-#{dep_name}")
-          dep_mod_meta = ModLibrary.thunderstore_check_for_named_mod_by_author(dep_name, dep_owner)
+          dep_mod_meta = ModLibrary.check_for_named_mod_by_author(dep_name, dep_owner)
           if dep_mod_meta.nil?
             LOG.warn("#{target_mod[:full_name]} requires #{dep}, which could not be found in the mod db. Skipping this dependency.")
             next
           end
+          # A dependency that is also requested is managed by its own entry, otherwise a pinned version gets replaced with the latest.
+          next if targeted_mods.any? { |requested_mod| requested_mod[:full_name].casecmp?(dep_mod_meta[:full_name]) }
           next if mod_dependencies.include?(dep_mod_meta)
           mod_dependencies << dep_mod_meta
           mod_dependency_already_installed = false
@@ -144,6 +163,13 @@ module SteamHydra
         end
       end
       
+      # A mod that could not be found may be on a source whose list was never read. Removing it would cost the world everything built with it.
+      unread_sources = mods_to_remove.empty? ? [] : ModLibrary.unread_sources()
+      unless unread_sources.empty?
+        LOG.warn("Not removing #{mods_to_remove} until the mod list of #{unread_sources.map { |source| source[:id] }.join(', ')} can be read.")
+        mods_to_remove = []
+      end
+
       LOG.info("Mod installs Requested: #{mods_to_install}") unless mods_to_install.empty?
       LOG.info("Mod dependencies are required and will also be installed: #{mod_dependencies_to_install}") unless mod_dependencies_to_install.empty?
       LOG.info("Mods no longer managed, being removed: #{mods_to_remove}") unless mods_to_remove.empty?
@@ -266,16 +292,19 @@ module SteamHydra
       end
 
       modprofile = JSON.parse(File.read("#{modprofile_directory}mod_profile.json"), symbolize_names: true)
+      pinned_versions = ModManager.pinned_mod_versions()
       updates_available = false
       modprofile[:installed].each do |mod|
-        moddb = ModLibrary.thunderstore_check_for_named_mod(mod[:full_name])
+        moddb = ModLibrary.check_for_named_mod(mod[:full_name])
         # A deleted package or a stale mod db would otherwise stop the update check for every other mod.
         if moddb.nil?
           LOG.warn("Could not find installed mod #{mod[:full_name]} in the mod db, skipping its update check.")
           next
         end
-        LOG.info("Checking for #{mod[:full_name]} updates: current #{mod[:version]} -> #{moddb[:target_version]} | #{mod[:version].strip != moddb[:target_version].strip}");
-        updates_available = true if "#{mod[:version].strip}" != "#{moddb[:target_version].strip}"
+        # A pinned mod stays on its pin. Comparing it to the latest would restart the server on every check, with nothing to install.
+        target_version = pinned_versions.fetch(mod[:full_name].downcase, moddb[:target_version])
+        LOG.info("Checking for #{mod[:full_name]} updates: current #{mod[:version]} -> #{target_version} | #{mod[:version].strip != target_version.strip}");
+        updates_available = true if "#{mod[:version].strip}" != "#{target_version.strip}"
       end
       return updates_available
     end
@@ -283,10 +312,10 @@ module SteamHydra
     # Downloads and installs a single mod. Returns false when the download or the extraction failed, the
     # mod is then left out of the mod profile so the next update check picks it up again.
     def self.install_mod(mod, staging_directory, server_directory)
-      LOG.info("Starting Mod install: #{mod[:name]}")
+      LOG.info("Starting Mod install: #{mod[:name]} #{mod[:target_version]} from #{mod[:source]}")
       # Anything a previously failed mod left behind would get copied into this mods plugin folder.
       ModManager.clear_staging_directory(staging_directory)
-      return false unless thunderstore_download_mod(mod[:version_download_url], "#{staging_directory}/#{mod[:name]}.zip")
+      return false unless download_mod(mod[:version_download_url], "#{staging_directory}/#{mod[:name]}.zip")
 
       return extract_and_move_mod(staging_directory, mod[:name], server_directory: server_directory)
     end
@@ -305,7 +334,7 @@ module SteamHydra
       LOG.warn("Mods that could not be installed: #{failed_mod_installs}. Retrying in #{INSTALL_FAILURE_COOLDOWN} seconds.")
     end
 
-    # Installing mods stops the server, so retrying a download that thunderstore keeps failing on every
+    # Installing mods stops the server, so retrying a download that keeps failing on every
     # update check would keep bouncing it. Hold off until the cooldown expires.
     def self.in_install_failure_cooldown?()
       return false if @install_failed_at.nil?
@@ -316,7 +345,7 @@ module SteamHydra
 
     # Returns false once the retries are exhausted. Thunderstore fails downloads with a 5xx often enough
     # that it should not take the whole supervisor down with it.
-    def self.thunderstore_download_mod(url, destination_file)
+    def self.download_mod(url, destination_file)
       LOG.debug("Downloading file: #{url} to #{destination_file}")
       tries = 0
       loop do

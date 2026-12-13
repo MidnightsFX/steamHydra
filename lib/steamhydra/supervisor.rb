@@ -25,7 +25,7 @@ module SteamHydra
         # GameController.get_game_metadata()
 
         # Manage mods to be installed/removed
-        if SteamHydra.config[:update_mods_on_start]
+        if SteamHydra.config[:modded] && SteamHydra.config[:update_mods_on_start]
           ModLibrary.populate_game_mod_library(SteamHydra.config[:server].downcase.to_sym, true)
         end
         ModManager.install_or_update_mods()

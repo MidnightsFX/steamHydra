@@ -1,4 +1,5 @@
 require 'fileutils'
+require 'shellwords'
 
 module SteamHydra
   module StartupManager
@@ -39,13 +40,16 @@ module SteamHydra
                '/valheim_start.sh'
              end
       command = []
-      command << "SERVERNAME='#{SteamHydra.config[:sessionname]}'"
-      command << "PASSWORD='#{SteamHydra.config[:serverpass]}'"
+      command << "SERVERNAME=#{SteamHydra.config[:sessionname].shellescape}"
+      command << "PASSWORD=#{SteamHydra.config[:serverpass].shellescape}"
       command << "PORT=#{SteamHydra.config[:port]}"
-      command << "WORLDNAME='#{SteamHydra.config[:servermap]}'"
-      command << "SAVEDIR='#{SteamHydra.config[:server_dir]}saves/#{SteamHydra.config[:servermap]}'"
+      command << "WORLDNAME=#{SteamHydra.config[:servermap].shellescape}"
+      command << "SAVEDIR=#{"#{SteamHydra.config[:server_dir]}saves/#{SteamHydra.config[:servermap]}".shellescape}"
       command << "WORLDSAVEINTERVAL='#{SteamHydra.config[:valheim][:world_save_interval]}'"
-      command << "FLAGARGS='-Crossplay 1'" if SteamHydra.config[:crossplay]
+      # Public goes in as a flag so it also reaches the startup scripts already on a server's volume, which are only written when missing.
+      flag_args = ["-public #{SteamHydra.config[:public]}"]
+      flag_args << '-Crossplay 1' if SteamHydra.config[:crossplay]
+      command << "FLAGARGS='#{flag_args.join(' ')}'"
       command << ".#{file}"
       full_command = command.join(' ')
       LOG.debug("Built Valheim startup command: #{full_command}")

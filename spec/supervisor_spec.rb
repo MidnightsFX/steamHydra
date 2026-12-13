@@ -1,4 +1,46 @@
 RSpec.describe SteamHydra::Supervisor do
+  describe 'main_loop' do
+    around do |example|
+      original_modded = SteamHydra.config[:modded]
+      original_update = SteamHydra.config[:update_mods_on_start]
+      example.run
+      SteamHydra.set_cfg_value(:modded, original_modded)
+      SteamHydra.set_cfg_value(:update_mods_on_start, original_update)
+    end
+
+    before do
+      SteamHydra.set_fatal
+      SteamHydra.check_and_set_server('Valheim')
+      allow(SteamHydra::FileManipulator).to receive(:install_server).and_return(false)
+      allow(SteamHydra::FileManipulator).to receive(:install_modtools)
+      allow(SteamHydra::FileManipulator).to receive(:validate_gamefiles)
+      allow(SteamHydra::FileManipulator).to receive(:ensure_file)
+      allow(SteamHydra::ModLibrary).to receive(:set_create_moddb_persisted_cache)
+      allow(SteamHydra::ModLibrary).to receive(:populate_game_mod_library)
+      allow(SteamHydra::ModManager).to receive(:install_or_update_mods)
+      allow(SteamHydra::StartupManager).to receive(:set_startup_cmd_by_server_type)
+      allow(SteamHydra::Supervisor).to receive(:run_server)
+    end
+
+    it 'does not refresh the mod db on start for a server without mods, which has no mod db' do
+      SteamHydra.set_cfg_value(:modded, false)
+      SteamHydra.set_update_mods_on_start(true)
+
+      SteamHydra::Supervisor.main_loop({})
+
+      expect(SteamHydra::ModLibrary).not_to have_received(:populate_game_mod_library)
+    end
+
+    it 'refreshes the mod db on start for a server with mods' do
+      SteamHydra.set_cfg_value(:modded, true)
+      SteamHydra.set_update_mods_on_start(true)
+
+      SteamHydra::Supervisor.main_loop({})
+
+      expect(SteamHydra::ModLibrary).to have_received(:populate_game_mod_library).with(:valheim, true)
+    end
+  end
+
   describe 'refresh_pending_update' do
     before do
       allow(SteamHydra::LOG).to receive(:info)

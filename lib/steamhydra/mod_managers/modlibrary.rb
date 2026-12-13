@@ -1,180 +1,197 @@
 require "sqlite3"
 
 module SteamHydra
-  # Mod manager Interface
+  # Caches the mod lists of the mod sources, and looks mods up in them
   module ModLibrary
+
+    # A source is not asked for its list again within this many seconds.
+    MODLIST_REFRESH_COOLDOWN = 300
 
     @mod_db = nil
 
     def self.set_create_moddb_persisted_cache()
       return if (SteamHydra.config[:modded] == false)
 
-      if (File.exist?("/server/.steamhydra_cache/mod_library.db"))
-        @mod_db = SQLite3::Database.new "/server/.steamhydra_cache/mod_library.db"
-        return;
+      persisted_db = "/server/.steamhydra_cache/mod_library.db"
+      unless File.exist?(persisted_db)
+        FileManipulator.ensure_file("/server/.steamhydra_cache/")
+        FileUtils.cp("#{SteamHydra::FileManipulator.gem_resource_location}/steamhydra/cache/mod_library.db", persisted_db)
       end
-
-      FileManipulator.ensure_file("/server/.steamhydra_cache/")
-      FileUtils.cp("#{SteamHydra::FileManipulator.gem_resource_location}/steamhydra/cache/mod_library.db", "/server/.steamhydra_cache/mod_library.db")
-      @mod_db = SQLite3::Database.new "/server/.steamhydra_cache/mod_library.db"
+      ModLibrary.open_moddb(persisted_db)
     end
 
     def self.set_internal_moddb()
-      @mod_db = SQLite3::Database.new "#{SteamHydra::FileManipulator.gem_resource_location}/steamhydra/cache/mod_library.db"
+      ModLibrary.open_moddb("#{SteamHydra::FileManipulator.gem_resource_location}/steamhydra/cache/mod_library.db")
+    end
+
+    def self.open_moddb(path)
+      @mod_db = SQLite3::Database.new(path, results_as_hash: true)
+      ModLibrary.create_modtables_if_missing()
     end
 
     def self.create_modtables_if_missing()
-      if check_for_table("modmanager_updates") == false
+      @mod_db.execute("CREATE TABLE IF NOT EXISTS modmanager_updates (name text UNIQUE, last_update int);")
+      return if ModLibrary.check_for_table('valheim_mods')
+
+      @mod_db.transaction do
+        # download_url holds {version} in place of the version. versions is null when it is not known which ones exist.
         @mod_db.execute <<-SQL
-            CREATE TABLE modmanager_updates (
-              name text UNIQUE,
-              last_update int
-            );
-          SQL
-      end
-      unless @mod_db.table_info('valheim_thunderstore').nil?
-
-        tables = @mod_db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        tables = tables.flatten
-        LOG.debug("Table Status: #{tables}")
-
-        unless tables.include?("valheim_thunderstore")
-          @mod_db.execute <<-SQL
-            CREATE TABLE valheim_thunderstore (
-              name text,
-              owner text,
-              full_name text UNIQUE,
-              package_url text,
-              date_updated text,
-              uuid4 text,
-              current_version text,
-              download_url text,
-              dependencies text,
-              rating int
-            );
-          SQL
+          CREATE TABLE valheim_mods (
+            source text,
+            name text,
+            owner text,
+            full_name text,
+            current_version text,
+            versions text,
+            download_url text,
+            dependencies text,
+            rating int,
+            listed int,
+            UNIQUE (source, full_name)
+          );
+        SQL
+        if ModLibrary.check_for_table('valheim_thunderstore')
+          # The mod db of a version that only knew thunderstore. Its table is left in place, so going back to that version still works.
+          @mod_db.execute("INSERT INTO valheim_mods SELECT 'thunderstore', name, owner, full_name, current_version, NULL, download_url || '/{version}/', dependencies, rating, 1 FROM valheim_thunderstore")
+          @mod_db.execute("INSERT INTO modmanager_updates SELECT 'thunderstore', last_update FROM modmanager_updates WHERE name = 'valheim'")
         end
-
-        ModLibrary.populate_game_mod_library(:valheim, true)
-
       end
     end
 
+    def self.sources()
+      return SteamHydra.config[:mod_sources] || SteamHydra.mod_sources
+    end
+
+    # Reads the mod lists of the sources that have none cached yet, or of all of them with require_update.
     def self.populate_game_mod_library(game, require_update = false, recent_update = true)
-
-      case game
-
-      when :valheim
-        # return early if the database already exists and we don't care if its super up to date
-        if check_for_valheim_thunderstore_table && require_update == false
-          return
-        end
-        if recent_update
-          last_update_time = @mod_db.execute("SELECT last_update FROM modmanager_updates WHERE name='valheim'")
-          if !last_update_time.empty?
-            LOG.info("moddb last update timestamp #{last_update_time.flatten[0]} current time: #{Time.now.to_i} = #{(Time.now.to_i - last_update_time.flatten[0])}")
-            if (Time.now.to_i - last_update_time.flatten[0]) < 300
-              LOG.info(puts "Mod database was updated within the last 5 minutes, skipping update check.")
-              return
-            end
-          end
-        end
-        # Valheim currently supports thunderstore so we will use it to manage mods
-        modlist = SteamHydra::ThunderstoreAPI.get_available_modlist('valheim')
-        modlist.each do |entry|
-          ver = entry["versions"][0]["version_number"]
-          download_url = entry["versions"][0]["download_url"].gsub("/#{ver}/","")
-          dependencies = entry["versions"][0]["dependencies"].join(",")
-          # Insert the important stuff into the local db
-          @mod_db.execute("REPLACE INTO valheim_thunderstore (name, owner, full_name, package_url, date_updated, uuid4, current_version, download_url, dependencies, rating)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [entry["name"], entry["owner"], entry["full_name"], entry["package_url"], entry["date_updated"], entry["uuid"], ver, download_url, dependencies, entry["rating_score"]])
-          
-          @mod_db.execute("REPLACE INTO modmanager_updates (name, last_update) VALUES (?, ?)", "valheim", Time.now.to_i)
-        end
-
-      else
+      if game != :valheim
         LOG.warn("Invalid game (#{game}) passed to modmanager, please add support for the game before building its mod-library.")
+        return
       end
 
-    end
-
-    def self.check_for_valheim_thunderstore_table()
-      tables = @mod_db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-      tables = tables.flatten
-      LOG.debug("Table Status: #{tables}")
-      if tables.include?("valheim_thunderstore")
-        return true
-      else
-        return false
-      end
-    end
-
-    def self.thunderstore_check_for_named_mod(modname, version: 'latest')
-      mod_info = ModLibrary.check_for_named_mod(modname, 'valheim_thunderstore')
-      return select_mod_from_thunderstore(mod_info, version)
-    end
-
-    def self.thunderstore_check_for_named_mod_by_author(modname, author, version: 'latest')
-      mod_info = ModLibrary.check_for_named_mod_by_author(modname, author, 'valheim_thunderstore')
-      return select_mod_from_thunderstore(mod_info, version)
-    end
-
-    def self.check_for_named_mod_by_author(modname, author, modsource)
-      lookup = "SELECT * FROM #{modsource} WHERE name = '#{modname}' AND owner = '#{author}'"
-      LOG.debug("Searching local cached mod-db: #{lookup}")
-      mod_results = @mod_db.execute(lookup)
-      return select_mod_from_modsource_results(mod_results, modname)
-    end
-
-    def self.check_for_named_mod(modname, modsource)
-      lookup = "SELECT * FROM #{modsource} WHERE full_name LIKE '%#{modname}%' ORDER BY rating DESC"
-      LOG.debug("Searching local cached mod-db: #{lookup}")
-      mod_results = @mod_db.execute(lookup)
-      LOG.debug("Result: #{mod_results}");
-      return select_mod_from_modsource_results(mod_results, modname)
-    end
-
-    def self.select_mod_from_modsource_results(mod_results, modname)
-      return nil if mod_results.empty?
-      LOG.debug("Mod Search Result: #{mod_results}")
-      selected_mod = mod_results[0]
-      mod_hash = { name: selected_mod[0], owner: selected_mod[1], full_name: selected_mod[2], package_url: selected_mod[3], date_updated: selected_mod[4], uuid4: selected_mod[5], current_version: selected_mod[6], download_url: selected_mod[7], dependencies: selected_mod[8] }
-      if mod_results.length > 1
-        available_modnames = []
-        mod_results.each do |mod_result|
-          available_modnames << mod_result[2]
+      ModLibrary.sources.each do |source|
+        last_update = ModLibrary.last_update_time(source)
+        next if last_update && require_update == false
+        if last_update && recent_update && (Time.now.to_i - last_update) < MODLIST_REFRESH_COOLDOWN
+          LOG.info("The mod list of #{source[:id]} was updated within the last #{MODLIST_REFRESH_COOLDOWN / 60} minutes, skipping its update.")
+          next
         end
-        LOG.warn("Multiple Mods detected when searching for #{modname}. Selected: #{selected_mod[2]}")
-        LOG.warn("Mods found when searching '#{modname}' : #{available_modnames}")
+
+        modlist = ThunderstoreAPI.get_available_modlist(source[:listing_url])
+        if modlist.nil?
+          LOG.warn("Could not update the mod list of #{source[:id]}, #{last_update ? 'using the cached one' : 'mods that only it has cannot be installed'}.")
+          next
+        end
+        ModLibrary.store_modlist(source, modlist)
       end
-      return mod_hash
     end
 
-    def self.select_mod_from_thunderstore(mod_info, version)
-      return nil if mod_info.nil?
-      return nil if mod_info.empty?
-      selected_version = ""
-      if version == "latest"
-        selected_version = mod_info[:current_version]
-      else
-        selected_version = version
+    def self.last_update_time(source)
+      return @mod_db.get_first_value("SELECT last_update FROM modmanager_updates WHERE name = ?", [source[:id]])
+    end
+
+    # The sources whose mod list has never been read. Nothing is known about the mods they have.
+    def self.unread_sources()
+      return ModLibrary.sources.select { |source| ModLibrary.last_update_time(source).nil? }
+    end
+
+    def self.store_modlist(source, modlist)
+      @mod_db.transaction do
+        if modlist.empty?
+          LOG.warn("#{source[:id]} does not list any mods, keeping what is cached for it.")
+        else
+          # Mods that are gone from the list are kept as a last resort. An installed mod that cannot be looked up gets removed from the server.
+          @mod_db.execute("UPDATE valheim_mods SET listed = 0 WHERE source = ?", [source[:id]])
+        end
+        modlist.each do |entry|
+          # The name becomes a folder and part of shell commands, all the sites only allow these characters in it.
+          next unless entry["name"].match?(/\A\w+\z/)
+
+          versions = entry["versions"].select { |version| version["is_active"] != false && Gem::Version.correct?(version["version_number"]) }
+          next if versions.empty?
+
+          latest = ModLibrary.latest_version(versions)
+          download_url = ModLibrary.download_url_template(source, entry, latest)
+          # Keep to the versions the template is right for.
+          version_numbers = versions.select { |version| source[:download_url] || download_url.sub('{version}', version["version_number"]) == version["download_url"] }
+                                    .map { |version| version["version_number"] }
+          @mod_db.execute("REPLACE INTO valheim_mods (source, name, owner, full_name, current_version, versions, download_url, dependencies, rating, listed)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", [source[:id], entry["name"], entry["owner"], entry["full_name"], latest["version_number"], version_numbers.join(","), download_url, (latest["dependencies"] || []).join(","), entry["rating_score"].to_i])
+        end
+        @mod_db.execute("REPLACE INTO modmanager_updates (name, last_update) VALUES (?, ?)", [source[:id], Time.now.to_i])
       end
-      mod_info[:version_download_url] = "#{mod_info[:download_url]}/#{selected_version}/"
-      mod_info[:target_version] = selected_version
-      return mod_info
+      LOG.info("Updated the mod list of #{source[:id]}, it lists #{modlist.length} mods.")
+    rescue => e
+      LOG.error("The mod list of #{source[:id]} could not be used, keeping what is cached for it: #{e}")
+    end
+
+    # Hexium does not always list the newest version first, and has prereleases. Those only count for a mod without a full release.
+    def self.latest_version(versions)
+      return versions.max_by do |version|
+        number = Gem::Version.new(version["version_number"])
+        [number.prerelease? ? 0 : 1, number]
+      end
+    end
+
+    def self.download_url_template(source, entry, latest)
+      return latest["download_url"].sub(latest["version_number"], '{version}') unless source[:download_url]
+
+      return source[:download_url].sub('{owner}', entry["owner"]).sub('{name}', entry["name"])
+    end
+
+    # Finds a mod by its full name or a part of it, and picks the source to download it from.
+    def self.check_for_named_mod(modname, version: 'latest')
+      matches = ModLibrary.search_mods("instr(lower(full_name), lower(?)) > 0", [modname])
+      return nil if matches.empty?
+
+      # Which mod is meant is settled before its source. Otherwise a mod that only contains the name wins by being on a higher priority source.
+      full_name = modname
+      if matches.none? { |mod| mod["full_name"].casecmp?(modname) }
+        full_name = matches.max_by { |mod| [mod["listed"], mod["rating"].to_i] }["full_name"]
+        available_modnames = matches.map { |mod| mod["full_name"] }.uniq(&:downcase)
+        if available_modnames.length > 1
+          LOG.warn("Multiple Mods detected when searching for #{modname}. Selected: #{full_name}")
+          LOG.warn("Mods found when searching '#{modname}' : #{available_modnames}")
+        end
+      end
+      return ModLibrary.select_source(matches, full_name, version)
+    end
+
+    def self.check_for_named_mod_by_author(modname, author, version: 'latest')
+      full_name = "#{author}-#{modname}"
+      return ModLibrary.select_source(ModLibrary.search_mods("full_name = ? COLLATE NOCASE", [full_name]), full_name, version)
+    end
+
+    def self.search_mods(condition, values)
+      source_ids = ModLibrary.sources.map { |source| source[:id] }
+      mods = @mod_db.execute("SELECT * FROM valheim_mods WHERE source IN (#{(['?'] * source_ids.length).join(',')}) AND #{condition}", source_ids + values)
+      return mods.sort_by { |mod| [-mod["listed"], source_ids.index(mod["source"])] }
+    end
+
+    # Takes the mod from the highest priority source that has it, or that has the pinned version of it.
+    def self.select_source(mods, full_name, version)
+      # The same mod can be under a differently cased author on another site, while one site can have two mods that only differ in case.
+      copies = mods.select { |mod| mod["full_name"].casecmp?(full_name) }
+                   .group_by { |mod| mod["source"] }
+                   .map { |_source, same_source| same_source.find { |mod| mod["full_name"] == full_name } || same_source.first }
+      return nil if copies.empty?
+
+      selected_mod = copies.first
+      if version != 'latest'
+        pinned_mod = copies.find { |mod| mod["versions"].nil? || mod["versions"].split(",").include?(version) }
+        # The cached list can be older than the pinned version, so it is still worth a try.
+        LOG.warn("No mod source lists version #{version} of #{full_name}, trying #{selected_mod['source']}.") if pinned_mod.nil?
+        selected_mod = pinned_mod || selected_mod
+      end
+
+      target_version = version == 'latest' ? selected_mod["current_version"] : version
+      return { name: selected_mod["name"], owner: selected_mod["owner"], full_name: selected_mod["full_name"], source: selected_mod["source"],
+               dependencies: selected_mod["dependencies"], target_version: target_version,
+               version_download_url: selected_mod["download_url"].sub('{version}', target_version) }
     end
 
     def self.check_for_table(table_name)
-      tables = @mod_db.execute("SELECT name FROM sqlite_schema WHERE type ='table' AND name NOT LIKE 'sqlite_%'")
-      LOG.debug("DB Tables: #{tables}")
-      return tables.flatten.include?(table_name)
+      return @mod_db.table_info(table_name).any?
     end
-
-    # SQLite3::Database.new( "data.db" ) do |db|
-    #   db.execute( "select * from table" ) do |row|
-    #     p row
-    #   end
-    # end
-    
   end
 end

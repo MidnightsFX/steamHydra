@@ -24,7 +24,9 @@ module SteamHydra
       info = server.server_info
       LOG.debug("Found the following server information: #{info}")
       return info[:number_of_players]
-      rescue
+      rescue => e
+        # Valheim does not answer this query at all when it is started with -public 0.
+        LOG.warn("Could not read the player count from port #{stm_port} (#{e.class}), treating the server as empty.")
         return 0
       end
     end
